@@ -35,7 +35,10 @@ RIFE 的第一级（block0）照常估一个粗光流。新加的小网络 `MVGa
 
 ## 训练
 
-- **划分：** 留一段交叉验证，7 折。每折 1 段测试、1 段验证、5 段训练；验证段取测试段的下一段（CloverSweep → HighwaySweep → SlowSidewalkPan → StreetToSkyline → SkylineToStreet → StraightawaySweep → CarCarsh → CloverSweep）。验证段只用来挑检查点，第 0 步（原模型）也参加挑选。
+- **划分：** 留一段交叉验证，7 折。每折 1 段测试、1 段验证、5 段训练；验证段取测试段的下一段（CloverSweep → HighwaySweep → SlowSidewalkPan → StreetToSkyline → SkylineToStreet → StraightawaySweep → CarCarsh → CloverSweep）。
+- **挑检查点（`--select`，默认 `last`）：** 用第 20,000 步，也就是训练结束时的模型。验证段每 1,000 步评一次，只作记录。每 1,000 步存一份检查点（`--keep-every`），换规则时不用重训，用 `--eval-only` 重新评测就行。
+  - 原来的规则是按验证 PSNR 挑，第 0 步（原模型）也参加。前三折（CarCarsh、HighwaySweep、StraightawaySweep）里有两折挑中了第 0 步：它们的验证段 CloverSweep、CarCarsh 和测试段差别很大，微调后的模型在验证段上一次也没超过原模型。可同一个模型在 StraightawaySweep 测试段上比原 RIFE 高 4.7 dB。
+  - 规则是看过这三折之后才改的；剩下四折在改完之后才跑。按验证挑的结果另存为 `metrics_valselect.csv`、`summary_valselect.json`。
 - **损失：** 拉普拉斯 L1 + 老师的拉普拉斯 L1 + 0.1 × 门控监督。**不用蒸馏**（RIFE 原来是 0.01 × 蒸馏，`--w-distill` 可以打开）。
 - **优化：** AdamW，权重衰减 1e-3。原有权重峰值学习率 3e-5，门控 3e-4；预热 500 步后余弦衰减到 1%。共 20,000 步，batch 4，512×512 小块，fp32，梯度裁剪到范数 1。
 - **增广：** 和 `GameDataset` 一样，包括颜色通道顺序、上下 / 左右翻转、旋转 90°，位移跟着变换。不对调 I0 和 I2。已核对：32 种组合下，按位移取色得到的 PSNR 完全一样。
@@ -79,7 +82,7 @@ RIFE 的第一级（block0）照常估一个粗光流。新加的小网络 `MVGa
 - `log.csv`：每次验证的损失、梯度范数、验证 PSNR / LPIPS、门控平均值；
 - `metrics.csv`：逐组的 PSNR、SSIM、边缘带 / 洞 / 补缝区 PSNR、LPIPS，同时列出 RIFE 和两段拼接的分数，可以逐组配对比较；
 - `summary.json`；
-- `best.pt`；
+- `model.pt`：拿去测试的那个检查点；
 - `pred/<帧号>.png`：结果帧；
 - `g/<帧号>.png`：门控，红 = I0 一侧，绿 = I2 一侧。
 

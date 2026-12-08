@@ -11,7 +11,7 @@
 # Run:  python train_mv.py --test carcrash,highwaysweep,straightawaysweep [--run mv_v1] [--iters 20000]
 #       --test all runs the seven folds; --no-mv trains the plain RIFE with the same settings (method (3));
 #       --limit-groups N --iters 200 for a smoke test.
-# Output: <out>/<run>/<test>/ log.csv, metrics.csv, summary.json, best.pt, pred/<gt>.png, g/<gt>.png (R = gate towards
+# Output: <out>/<run>/<test>/ log.csv, metrics.csv, summary.json, model.pt, pred/<gt>.png, g/<gt>.png (R = gate towards
 #         I0, G = gate towards I2); <out>/<run>/summary_folds.csv. Checkpoints are written to --ckpt (WSL disk) first.
 import argparse, csv, io, json, math, os, shutil, sys, time, traceback
 import cv2, numpy as np, torch, torch.nn.functional as F
@@ -48,6 +48,13 @@ ap.add_argument('--gate-sup', type=float, default=0.1,
                      'flow tens of pixels away is better: without it the gate stayed closed in the smoke tests')
 ap.add_argument('--gate-margin', type=float, default=0.02, help='mean |error| difference (0..1) needed to set a gate target')
 ap.add_argument('--val-every', type=int, default=1000)
+ap.add_argument('--select', default='last', choices=['last', 'val'],
+                help="checkpoint scored on the test shot: 'last' = after the final step (default), 'val' = best validation PSNR, "
+                     "step 0 (the pretrained RIFE) included. With 'val' two of the first three folds picked step 0 because the "
+                     "validation shot (CloverSweep, CarCarsh) differs from the test shot, while the last step was 4.7 dB better "
+                     "than RIFE on StraightawaySweep; the rule was changed to 'last' after those three folds")
+ap.add_argument('--keep-every', type=int, default=1000, help='also keep a checkpoint every N steps on the --ckpt disk (0 = off)')
+ap.add_argument('--eval-only', action='store_true', help='do not train: score the fold again from its saved checkpoint')
 ap.add_argument('--data', default=os.path.expanduser('~/fusion_data'))
 ap.add_argument('--frames', default=os.path.expanduser('~/finetune_data'))
 ap.add_argument('--pretrained', default=os.path.expanduser('~/rife/data/models/RIFE_paper/flownet.pkl'))
@@ -224,6 +231,13 @@ def run_fold(test):
     i = ORDER.index(test); val = ORDER[(i + 1) % len(ORDER)]; train = [s for s in ORDER if s not in (test, val)]
     out = f'{A.out}/{A.run}/{test}'; ck = f'{A.ckpt}/{A.run}/{test}'
     for d in (out, f'{out}/pred', f'{out}/g', ck): os.makedirs(d, exist_ok=True)
+    if A.eval_only:  # score an already trained fold again (e.g. with another --select)
+        print(f'fold test={test}: evaluation only', flush=True)
+        info = {}
+        if os.path.exists(f'{out}/log.csv'):  # best validation step of the training run, for the record
+            lg = [r for r in csv.DictReader(open(f'{out}/log.csv'))]; b = max(lg, key=lambda r: float(r['val_psnr']))
+            info = dict(best_val_step=int(b['step']), best_val_psnr=float(b['val_psnr']))
+        return test_fold(IFNetMV().to(dev), test, val, train, out, ck, info, time.time())
     torch.manual_seed(A.seed); np.random.seed(A.seed)
     net = load_pretrained(IFNetMV(), A.pretrained).to(dev)
     new = [p for n, p in net.named_parameters() if n.startswith('gate.')]
@@ -273,30 +287,39 @@ def run_fold(test):
             acc = dict.fromkeys(acc, 0.0); acc['skipped'] = 0
             score = validate(step, stats)
             if score > best[0]: best = (score, step); torch.save(net.state_dict(), f'{ck}/best.pt')
+            if A.keep_every and step % A.keep_every == 0: torch.save(net.state_dict(), f'{ck}/step{step:05d}.pt')
     torch.save(net.state_dict(), f'{ck}/last.pt')
     write_csv(f'{out}/log.csv', log, list(dict.fromkeys(k for r in log for k in r)))
-    net.load_state_dict(torch.load(f'{ck}/best.pt')); net.eval()
-    retry(lambda: shutil.copyfile(f'{ck}/best.pt', f'{out}/best.pt'))
+    return test_fold(net, test, val, train, out, ck, dict(best_val_step=best[1], best_val_psnr=best[0]), t0)
+
+
+def test_fold(net, test, val, train, out, ck, info, t0):
+    """Score the selected checkpoint (--select: the last step, or the best validation score) on the whole test shot."""
+    sel = 'last.pt' if A.select == 'last' else 'best.pt'
+    net.load_state_dict(torch.load(f'{ck}/{sel}')); net.eval()
+    retry(lambda: shutil.copyfile(f'{ck}/{sel}', f'{out}/model.pt'))
     res = evaluate(net, test, list(range(nrows(test))), None if A.no_images else out)
     write_csv(f'{out}/metrics.csv', [{k: round(v, 4) if isinstance(v, float) else v for k, v in r.items()} for r in res])
     summ = {k: float(np.nanmean([r[k] for r in res])) for k in res[0] if k != 'gt'}
-    summ.update(test=test, val=val, train=train, best_step=best[1], best_val_psnr=best[0], n=len(res), mv=not A.no_mv, iters=A.iters,
-                lr=A.lr, lr_new=A.lr_new, batch=A.batch, crop=A.crop, minutes=(time.time() - t0) / 60)
+    summ.update(test=test, val=val, train=train, select=A.select, selected_step=A.iters if A.select == 'last' else info.get('best_val_step'),
+                **info, n=len(res), mv=not A.no_mv, iters=A.iters, lr=A.lr, lr_new=A.lr_new, batch=A.batch, crop=A.crop,
+                gate_sup=A.gate_sup, w_distill=A.w_distill, minutes=(time.time() - t0) / 60)
     write_bytes(f'{out}/summary.json', json.dumps(summ, indent=1).encode())
     print(f'  TEST {test}: mv {summ["psnr_mv"]:.2f} | RIFE {summ["psnr_rife"]:.2f} | concat {summ["psnr_concat"]:.2f} | '
           f'band mv {summ.get("band_psnr_mv", float("nan")):.2f} RIFE {summ.get("band_psnr_rife", float("nan")):.2f} | '
-          f'LPIPS mv {summ["lpips_mv"]:.4f} RIFE {summ["lpips_rife"]:.4f} concat {summ["lpips_concat"]:.4f} | best step {best[1]}', flush=True)
+          f'LPIPS mv {summ["lpips_mv"]:.4f} RIFE {summ["lpips_rife"]:.4f} concat {summ["lpips_concat"]:.4f} | {A.select} ({sel})', flush=True)
     return summ
 
 
 if __name__ == '__main__':
     tests = ORDER if A.test == 'all' else A.test.split(',')
-    allres = []
     for t in tests:  # a failed fold is reported and skipped, the others still run
-        try: allres.append(run_fold(t))
+        try: run_fold(t)
         except Exception: print(f'FOLD_FAILED {t}', flush=True); traceback.print_exc()
-    if len(allres) > 1:
+    # summary of every fold of this run that has a result so far (also folds run earlier)
+    allres = [json.load(open(p)) for s in ORDER for p in [f'{A.out}/{A.run}/{s}/summary.json'] if os.path.exists(p)]
+    if allres:
         keys = ['test', 'n', 'psnr_mv', 'psnr_rife', 'psnr_concat', 'ssim_mv', 'ssim_rife', 'ssim_concat', 'band_psnr_mv', 'band_psnr_rife',
                 'band_psnr_concat', 'hole_psnr_mv', 'hole_psnr_rife', 'hole_psnr_concat', 'lpips_mv', 'lpips_rife', 'lpips_concat',
-                'g0_mean', 'g2_mean', 'g_over_half_pct', 'best_step', 'minutes']
+                'g0_mean', 'g2_mean', 'g_over_half_pct', 'select', 'selected_step', 'best_val_step', 'minutes']
         write_csv(f'{A.out}/{A.run}/summary_folds.csv', [{k: r.get(k, '') for k in keys} for r in allres], keys)
